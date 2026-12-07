@@ -14,6 +14,7 @@ ap.add_argument('--limit', type=float, default=0)
 ap.add_argument('--seed', type=int, default=21)
 ap.add_argument('--fill', type=int, default=1, help='1 = keep full-frame images (wide fields); 0 = cut out centred objects on black')
 ap.add_argument('--stills', default='')
+ap.add_argument('--plan', default='', help='journey plan JSON (see journey_director.py); validated and clamped before use')
 ap.add_argument('--plot-only', action='store_true')
 args = ap.parse_args()
 FPS = 30
@@ -62,12 +63,24 @@ dip_idx = pick(-slope, 12.0, np.percentile(-slope, 92), max_n=int(dur/25))
 swell_idx = pick(slope, 12.0, np.percentile(slope, 92), max_n=int(dur/25))
 
 # ====================================================================== the journey script (timed to the music)
-SCRIPT = [('cruise', 8, 0), ('through', 10, 0), ('transit', 6, None), ('wormhole', 10, None),
+import journey_director as jd
+LEGACY_SCRIPT = [('cruise', 8, 0), ('through', 10, 0), ('transit', 6, None), ('wormhole', 10, None),
           ('cruise', 6, 1), ('through', 10, 1), ('approach_hole', 18, None), ('fall', 7, None),
           ('cruise', 6, 2), ('through', 10, 2), ('transit', 6, None), ('wormhole', 10, None),
           ('cruise', 6, 3), ('through', 10, 3), ('transit', 4, None), ('wormhole', 8, None),
           ('cruise', 6, 4), ('through', 10, 4), ('approach_hole', 16, None), ('fall', 8, None),
           ('cruise', 6, 5), ('through', 12, 5), ('emerge', 4, None)]
+if args.plan:
+    with open(args.plan) as fh:
+        plan = jd.validate_plan(json.load(fh), dur)          # untrusted input: only enums and clamped numbers survive
+elif dur < 150:
+    plan = jd.default_plan(dur)                           # short tracks: fewer, longer sections so nothing is rushed
+else:
+    plan = None                                           # long tracks keep the original full journey
+SCRIPT = jd.script_from_plan(plan) if plan else LEGACY_SCRIPT
+ENERGY = plan['energy'] if plan else 1.0
+PALETTE = plan['palette'] if plan else 'any'
+print('journey plan:', json.dumps(plan) if plan else 'legacy full journey', flush=True)
 tot = sum(s[1] for s in SCRIPT)
 B = [0.0]
 for s in SCRIPT: B.append(B[-1]+s[1]*dur/tot)
@@ -97,7 +110,7 @@ ar = np.arange(NF)
 lobe = lambda c, s: np.exp(-0.5*((ar-c)/(s*FPS))**2)
 omega = lambda i: 2*math.pi/(7.0-3.5*En[i])
 
-base = 2.5 + 5.5*gauss(En, 1.5)**1.2
+base = (2.5 + 5.5*gauss(En, 1.5)**1.2)*ENERGY
 surge = np.zeros(NF); ease = np.zeros(NF)
 for i in swell_idx: surge += lobe(i+0.5*FPS, 2.0)
 for i in dip_idx: ease += lobe(i+1.0*FPS, 2.2)
@@ -211,6 +224,11 @@ for c in _cand:      # drop near-duplicates (same object released in several cro
     if any(float(t@k) > 0.92 for k in (q['_sig'] for q in _kept)): continue
     c['_sig'] = t; _kept.append(c)
 _cand = _kept
+if PALETTE != 'any':      # favour warm (red/orange/gold) or cool (teal/blue/purple) fields when enough of them exist
+    _pal = [c for c in _cand if (c['hue'] <= 25 or c['hue'] >= 165)] if PALETTE == 'warm' else [c for c in _cand if 80 <= c['hue'] <= 150]
+    if len(_pal) >= 24:
+        _cand = _pal
+    print(f'palette {PALETTE}: {len(_pal)} matching plates' + ('' if len(_pal) >= 24 else ' (too few, using all)'), flush=True)
 if len(_cand) < 12: sys.exit(f'plate pack too small ({len(_cand)} usable plates)')
 if args.fill:      # each nebula gets its own hue-coherent set, no image shared between nebulae
     _by_hue = sorted(_cand, key=lambda c: c['hue']); _n = len(_by_hue)//len(QUERIES)

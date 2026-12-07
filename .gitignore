@@ -23,3 +23,5 @@ node_modules/
 # macOS
 .DS_Store
 !.claude/settings.json
+
+assets/music_space_plates/

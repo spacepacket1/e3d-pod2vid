@@ -426,3 +426,19 @@ class Pod2VidWorkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MusicLengthMessageTests(unittest.TestCase):
+    def test_too_long_track_gives_a_customer_facing_message(self):
+        import pod2vid_worker as w
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(w, "resolve_audio_input", return_value=(Path(tmp) / "a.m4a", None)), \
+                mock.patch.object(w, "music_plates_dir", return_value=Path(tmp)), \
+                mock.patch.object(w.subprocess, "check_output", return_value="105.7\n"):
+            with self.assertRaises(w.WorkerError) as caught:
+                w.render_music_space({"jobId": "cast_job_x", "input": {"kind": "upload"}}, {"work": Path(tmp)})
+        error = caught.exception
+        self.assertEqual(error.code, "ERR_MANIFEST_VALIDATION")
+        self.assertIn("up to 60 seconds", error.safe_message)
+        self.assertIn("this track is 106 seconds", error.safe_message)
+        self.assertNotIn(tmp, error.safe_message)

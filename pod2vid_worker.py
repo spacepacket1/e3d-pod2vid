@@ -770,7 +770,9 @@ def render_music_space(manifest: dict[str, Any], paths: dict[str, Path]) -> list
     except Exception as error:
         raise WorkerError("ERR_INPUT_MISSING", f"Could not read audio duration: {error}")
     if audio_seconds > MUSIC_SPACE_MAX_SECONDS:
-        raise WorkerError("ERR_MANIFEST_VALIDATION", f"music_space supports tracks up to {MUSIC_SPACE_MAX_SECONDS}s (got {audio_seconds:.0f}s)")
+        # The customer can act on this one, and it holds no paths, so it is also the message they see.
+        message = f"Music videos accept tracks up to {MUSIC_SPACE_MAX_SECONDS} seconds for now; this track is {audio_seconds:.0f} seconds. Use a shorter clip."
+        raise WorkerError("ERR_MANIFEST_VALIDATION", message, safe_message=message)
     seed = int(hashlib.sha256(str(manifest["jobId"]).encode()).hexdigest()[:8], 16) % 100000
     height = int((manifest.get("options") or {}).get("musicResolution") or 720)
     work = paths["work"] / "music_space"

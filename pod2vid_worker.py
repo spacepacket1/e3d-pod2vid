@@ -81,7 +81,7 @@ PRESETS = {
         "music": True,
     },
 }
-MUSIC_SPACE_MAX_SECONDS = 300
+MUSIC_SPACE_MAX_SECONDS = int(os.environ.get("CAST_MUSIC_MAX_SECONDS") or 60)   # keep in step with the Cast API
 REVISION_TYPES = {"thumbnail", "metadata", "subtitle_style"}
 SAFE_ERROR_MESSAGES = {
     "ERR_MANIFEST_VALIDATION": "The job manifest is invalid.",

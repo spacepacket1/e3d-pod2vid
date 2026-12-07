@@ -72,7 +72,16 @@ PRESETS = {
         "video_size": (1080, 1920),
         "required_keys": ["OPENAI_API_KEY", "CLAUDE_API_KEY", "PEXELS_API_KEY"],
     },
+    # Deterministic music-driven space journey: DSP + procedural rendering, no AI/API keys needed.
+    "music_space": {
+        "kind": "audio",
+        "aspect": "16:9",
+        "video_size": (1280, 720),
+        "required_keys": [],
+        "music": True,
+    },
 }
+MUSIC_SPACE_MAX_SECONDS = 300
 REVISION_TYPES = {"thumbnail", "metadata", "subtitle_style"}
 SAFE_ERROR_MESSAGES = {
     "ERR_MANIFEST_VALIDATION": "The job manifest is invalid.",
@@ -274,6 +283,8 @@ def resolve_required_env(manifest: dict[str, Any]) -> list[str]:
     if manifest.get("mode") == "revision":
         return []
     preset = preset_config(manifest["preset"])
+    if preset.get("music"):
+        return []
     needed = list(preset["required_keys"])
     if manifest.get("mode") == "render" and manifest.get("input", {}).get("kind") in {"upload", "url"}:
         if transcription_engine(manifest) == "assemblyai" and "ASSEMBLYAI_API_KEY" not in needed:
@@ -725,7 +736,79 @@ def render_thumbnail(manifest: dict[str, Any], paths: dict[str, Path], title: st
     return thumbnail_path
 
 
+def render_music_space(manifest: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
+    """Render the music_space preset: a continuous space journey synced to the audio."""
+    import hashlib
+    emit("job.progress", phase="render", detail="Preparing input")
+    input_payload = manifest.get("input") or {}
+    if input_payload.get("kind") == "transcript":
+        raise WorkerError("ERR_MANIFEST_VALIDATION", "music_space requires an audio input")
+    audio_path, _ = resolve_audio_input(manifest, paths)
+    plates = Path(os.environ.get("MUSIC_SPACE_PLATES_DIR") or Path(__file__).resolve().parent / "assets" / "music_space_plates")
+    if not plates.is_dir():
+        raise WorkerError("ERR_ENV_MISSING", f"music_space plate pack missing: {plates}")
+    try:
+        audio_seconds = float(subprocess.check_output([os.environ.get("FFPROBE_PATH", "ffprobe"), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(audio_path)], text=True).strip())
+    except Exception as error:
+        raise WorkerError("ERR_INPUT_MISSING", f"Could not read audio duration: {error}")
+    if audio_seconds > MUSIC_SPACE_MAX_SECONDS:
+        raise WorkerError("ERR_MANIFEST_VALIDATION", f"music_space supports tracks up to {MUSIC_SPACE_MAX_SECONDS}s (got {audio_seconds:.0f}s)")
+    seed = int(hashlib.sha256(str(manifest["jobId"]).encode()).hexdigest()[:8], 16) % 100000
+    height = int((manifest.get("options") or {}).get("musicResolution") or 720)
+    work = paths["work"] / "music_space"
+    command = [sys.executable, str(Path(__file__).resolve().parent / "music_space.py"), str(audio_path), str(work),
+               "--plates", str(plates), "--res", str(height), "--seed", str(seed)]
+    emit("job.progress", phase="render", detail="Rendering space journey")
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ.copy())
+    tail: list[str] = []
+    last = -1
+    for line in proc.stdout:  # type: ignore[union-attr]
+        line = line.rstrip()
+        if line.startswith("PROGRESS "):
+            pct = int(float(line.split()[1]) * 100)
+            if pct // 5 != last:
+                last = pct // 5
+                emit("job.progress", phase="render", detail=f"Rendering space journey ({pct}%)", percent=pct)
+        else:
+            tail = (tail + [line])[-20:]
+    if proc.wait() != 0:
+        raise WorkerError("ERR_RENDER_FAILED", "music_space renderer failed: " + " | ".join(tail[-5:]))
+    rendered = work / "journey.mp4"
+    if not rendered.exists():
+        raise WorkerError("ERR_RENDER_FAILED", "music_space produced no video")
+    final = paths["artifacts"] / "video.mp4"
+    if watermark_enabled(manifest):
+        overlay_watermark(manifest, rendered, final)
+    else:
+        shutil.copy2(rendered, final)
+    thumb = paths["artifacts"] / "thumbnail.png"
+    ffmpeg = os.environ.get("FFMPEG_PATH", "ffmpeg")
+    try:
+        total = float(subprocess.check_output([os.environ.get("FFPROBE_PATH", "ffprobe"), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(final)], text=True).strip())
+    except Exception:
+        total = 0.0
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-ss", f"{min(max(total * 0.35, 3.0), max(total - 1.0, 0.0)):.2f}", "-i", str(final), "-frames:v", "1", str(thumb)], check=False)
+    if not thumb.exists():
+        subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", str(final), "-frames:v", "1", str(thumb)], check=True)
+    metadata = create_metadata_payload(manifest, title=(manifest.get("platformMetadata") or {}).get("title") or manifest.get("title") or "Space journey")
+    metadata["tags"] = (manifest.get("platformMetadata") or {}).get("tags") or ["music", "space", "visualizer"]
+    metadata["seed"] = seed
+    metadata["credits"] = "Backgrounds: NASA, ESA, CSA, STScI (Hubble and Webb)."
+    metadata_path = paths["artifacts"] / "metadata.json"
+    social_copy_path = paths["artifacts"] / "social-copy.json"
+    write_json(metadata_path, metadata)
+    write_json(social_copy_path, create_social_copy_payload(metadata))
+    return [
+        build_artifact(manifest, "video", final, "mp4", "video/mp4"),
+        build_artifact(manifest, "thumbnail", thumb, "thumbnail", "image/png"),
+        build_artifact(manifest, "metadata", metadata_path, "metadata", "application/json"),
+        build_artifact(manifest, "social_copy", social_copy_path, "social_copy", "application/json"),
+    ]
+
+
 def render_job(manifest: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
+    if preset_config(manifest["preset"]).get("music"):
+        return render_music_space(manifest, paths)
     emit("job.progress", phase="render", detail="Preparing input")
     audio_path, diarization_path = resolve_audio_input(manifest, paths)
     config = preset_config(manifest["preset"])

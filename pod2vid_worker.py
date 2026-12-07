@@ -21,6 +21,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+import journey_director
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -774,6 +776,16 @@ def render_music_space(manifest: dict[str, Any], paths: dict[str, Path]) -> list
     work = paths["work"] / "music_space"
     command = [sys.executable, str(Path(__file__).resolve().parent / "music_space.py"), str(audio_path), str(work),
                "--plates", str(plates), "--res", str(height), "--seed", str(seed)]
+    direction = journey_director.clean_prompt((manifest.get("options") or {}).get("direction"))
+    direction_info = None
+    if direction:
+        emit("job.progress", phase="render", detail="Planning the journey")
+        plan, info = journey_director.plan_from_prompt(direction, audio_seconds)
+        work.mkdir(parents=True, exist_ok=True)
+        plan_path = work / "journey-plan.json"
+        write_json(plan_path, plan)
+        command += ["--plan", str(plan_path)]
+        direction_info = {"prompt": direction, "source": info["source"], "note": info["note"], "plan": plan}
     emit("job.progress", phase="render", detail="Rendering space journey")
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ.copy())
     tail: list[str] = []
@@ -809,6 +821,8 @@ def render_music_space(manifest: dict[str, Any], paths: dict[str, Path]) -> list
     metadata = create_metadata_payload(manifest, title=(manifest.get("platformMetadata") or {}).get("title") or manifest.get("title") or "Space journey")
     metadata["tags"] = (manifest.get("platformMetadata") or {}).get("tags") or ["music", "space", "visualizer"]
     metadata["seed"] = seed
+    if direction_info:
+        metadata["direction"] = direction_info
     metadata["credits"] = "Backgrounds: NASA, ESA, CSA, STScI (Hubble and Webb)."
     metadata_path = paths["artifacts"] / "metadata.json"
     social_copy_path = paths["artifacts"] / "social-copy.json"

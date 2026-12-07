@@ -277,6 +277,14 @@ def transcription_engine(manifest: dict[str, Any]) -> str:
     return str((manifest.get("options") or {}).get("transcriptionEngine") or "assemblyai").lower()
 
 
+def uses_nasa_backdrop(manifest: dict[str, Any]) -> bool:
+    return str((manifest.get("options") or {}).get("backdrop") or "").lower() == "nasa"
+
+
+def music_plates_dir() -> Path:
+    return Path(os.environ.get("MUSIC_SPACE_PLATES_DIR") or Path(__file__).resolve().parent / "assets" / "music_space_plates")
+
+
 def resolve_required_env(manifest: dict[str, Any]) -> list[str]:
     if manifest.get("dryRun"):
         return []
@@ -286,6 +294,8 @@ def resolve_required_env(manifest: dict[str, Any]) -> list[str]:
     if preset.get("music"):
         return []
     needed = list(preset["required_keys"])
+    if uses_nasa_backdrop(manifest):
+        needed = [key for key in needed if key not in ("PEXELS_API_KEY", "CLAUDE_API_KEY")]
     if manifest.get("mode") == "render" and manifest.get("input", {}).get("kind") in {"upload", "url"}:
         if transcription_engine(manifest) == "assemblyai" and "ASSEMBLYAI_API_KEY" not in needed:
             needed.append("ASSEMBLYAI_API_KEY")
@@ -744,7 +754,7 @@ def render_music_space(manifest: dict[str, Any], paths: dict[str, Path]) -> list
     if input_payload.get("kind") == "transcript":
         raise WorkerError("ERR_MANIFEST_VALIDATION", "music_space requires an audio input")
     audio_path, _ = resolve_audio_input(manifest, paths)
-    plates = Path(os.environ.get("MUSIC_SPACE_PLATES_DIR") or Path(__file__).resolve().parent / "assets" / "music_space_plates")
+    plates = music_plates_dir()
     if not plates.is_dir():
         raise WorkerError("ERR_ENV_MISSING", f"music_space plate pack missing: {plates}")
     try:
@@ -815,6 +825,10 @@ def render_job(manifest: dict[str, Any], paths: dict[str, Path]) -> list[dict[st
     env = os.environ.copy()
     env["VIDEO_WIDTH"] = str(config["video_size"][0])
     env["VIDEO_HEIGHT"] = str(config["video_size"][1])
+    if uses_nasa_backdrop(manifest):
+        env["BROLL_PROVIDER"] = "nasa"
+        env["NASA_PLATES_DIR"] = str(music_plates_dir())
+        env["BACKDROP_SEED"] = str(int(hashlib.sha256(str(manifest["jobId"]).encode()).hexdigest()[:8], 16) % 100000)
     output_path = paths["work"] / "pipeline-output.mp4"
     if diarization_path:
         shutil.copy2(diarization_path, output_path.parent / f"{audio_path.stem}-diarization.json")

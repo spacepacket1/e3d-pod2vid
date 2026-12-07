@@ -60,7 +60,9 @@ ASSEMBLYAI_KEY = os.environ.get('ASSEMBLYAI_API_KEY', '')
 OPENAI_KEY     = os.environ.get('OPENAI_API_KEY', '')   # TTS only
 CLAUDE_KEY     = os.environ.get('CLAUDE_API_KEY', '')
 PEXELS_KEY     = os.environ.get('PEXELS_API_KEY', '')
-BROLL_PROVIDER = os.environ.get('BROLL_PROVIDER', 'pexels').lower()   # pexels | higgsfield
+BROLL_PROVIDER = os.environ.get('BROLL_PROVIDER', 'pexels').lower()   # pexels | higgsfield | nasa
+NASA_PLATES_DIR = os.environ.get('NASA_PLATES_DIR', str(Path(__file__).resolve().parent / 'assets' / 'music_space_plates'))
+BACKDROP_SEED  = int(os.environ.get('BACKDROP_SEED', '0') or 0)
 HF_MAX_CLIPS   = int(os.environ.get('HIGGSFIELD_MAX_CLIPS', '8'))      # spend cap per run
 HF_DURATION    = int(os.environ.get('HIGGSFIELD_DURATION', '5'))
 HF_STYLE       = os.environ.get('HIGGSFIELD_STYLE', 'cinematic, soft volumetric light, shallow depth of field, slow camera move, no text, no logos, no real faces')
@@ -274,6 +276,56 @@ def download_clips(queries):
             log(f'  error "{query}": {e}')
     return clip_map
 
+# ── NASA / ESA Hubble + Webb image backdrops (no API keys, no downloads) ──────
+
+def nasa_images():
+    import random
+    from PIL import Image as _Im
+    d = Path(NASA_PLATES_DIR)
+    files = sorted(p for p in d.glob('*') if p.suffix.lower() in ('.jpg', '.jpeg', '.png')) if d.is_dir() else []
+    ok = []
+    for p in files:
+        try:
+            with _Im.open(p) as im:
+                w, h = im.size
+            if min(w, h) >= 700:
+                ok.append(p)
+        except Exception:
+            continue
+    if not ok:
+        sys.exit(f'Error: no usable NASA images in {d} (set NASA_PLATES_DIR)')
+    random.Random(BACKDROP_SEED).shuffle(ok)
+    return ok
+
+def nasa_clip(image, out_path, dur=10, fps=25):
+    """slow push-in over one Hubble/Webb image, slightly darkened so captions stay readable"""
+    bw, bh = int(W * 1.25) // 2 * 2, int(H * 1.25) // 2 * 2
+    vf = (f'scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},'
+          f"zoompan=z='min(1+0.0009*on,1.22)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={dur*fps}:s={W}x{H}:fps={fps},"
+          f'eq=brightness=-0.07:saturation=1.1,format=yuv420p')
+    cmd = [FFMPEG, '-y', '-loglevel', 'error', '-loop', '1', '-i', str(image), '-t', str(dur), '-vf', vf,
+           '-r', str(fps), '-c:v', 'libx264', '-preset', 'fast', '-crf', '22', '-pix_fmt', 'yuv420p', str(out_path)]
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError(f'ffmpeg nasa clip failed:\n{r.stderr.decode()[-300:]}')
+
+def nasa_clips(n_segments):
+    """one image per segment (cycling through the pack in a seeded order); returns (queries, clip_map)"""
+    BROLL_DIR.mkdir(parents=True, exist_ok=True)
+    imgs = nasa_images()
+    queries, clip_map = [], {}
+    for i in range(n_segments):
+        img = imgs[i % len(imgs)]
+        q = f'nasa:{img.name}'
+        queries.append(q)
+        if q not in clip_map:
+            out = BROLL_DIR / ('nasa_' + hashlib.md5(f'{q}{W}x{H}'.encode()).hexdigest()[:10] + '.mp4')
+            if not out.exists():
+                log(f'  backdrop: {img.name}')
+                nasa_clip(img, out)
+            clip_map[q] = str(out)
+    return queries, clip_map
+
 # ── PIL rendering ─────────────────────────────────────────────────────────────
 
 def load_font(size):
@@ -382,13 +434,15 @@ def write_srt(segments, srt_path):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def run():
-    if BROLL_PROVIDER not in ('pexels', 'higgsfield'):
-        sys.exit(f'Error: unknown BROLL_PROVIDER {BROLL_PROVIDER!r} (pexels | higgsfield)')
+    if BROLL_PROVIDER not in ('pexels', 'higgsfield', 'nasa'):
+        sys.exit(f'Error: unknown BROLL_PROVIDER {BROLL_PROVIDER!r} (pexels | higgsfield | nasa)')
+    nasa = BROLL_PROVIDER == 'nasa'
     required = [(ASSEMBLYAI_KEY, 'ASSEMBLYAI_API_KEY'),
-                (OPENAI_KEY, 'OPENAI_API_KEY'),
-                (CLAUDE_KEY, 'CLAUDE_API_KEY')]
-    required.append((os.environ.get('HIGGSFIELD_API_KEY', ''), 'HIGGSFIELD_API_KEY')
-                    if BROLL_PROVIDER == 'higgsfield' else (PEXELS_KEY, 'PEXELS_API_KEY'))
+                (OPENAI_KEY, 'OPENAI_API_KEY')]
+    if not nasa:
+        required.append((CLAUDE_KEY, 'CLAUDE_API_KEY'))
+        required.append((os.environ.get('HIGGSFIELD_API_KEY', ''), 'HIGGSFIELD_API_KEY')
+                        if BROLL_PROVIDER == 'higgsfield' else (PEXELS_KEY, 'PEXELS_API_KEY'))
     for key, name in required:
         if not key:
             sys.exit(f'Error: {name} not set. Copy .env.example to .env and fill in your keys.')
@@ -414,21 +468,26 @@ def run():
     segments = merge_short(utterances)
     log(f'{len(utterances)} utterances -> {len(segments)} segments')
 
-    # 2. Generate Pexels queries
-    if QUERY_CACHE.exists():
-        log(f'Loading cached queries -> {QUERY_CACHE.name}')
-        queries = json.loads(QUERY_CACHE.read_text())
+    if nasa:
+        # 2+3. Hubble/Webb backdrops: one image per segment, no queries or downloads
+        queries, clip_map = nasa_clips(len(segments))
+        fallback = next(iter(clip_map.values()))
     else:
-        log(f'Generating {len(segments)} Pexels queries via GPT...')
-        queries = generate_queries(segments)
-        QUERY_CACHE.write_text(json.dumps(queries, indent=2))
-        log(f'Queries cached -> {QUERY_CACHE.name}')
+        # 2. Generate Pexels queries
+        if QUERY_CACHE.exists():
+            log(f'Loading cached queries -> {QUERY_CACHE.name}')
+            queries = json.loads(QUERY_CACHE.read_text())
+        else:
+            log(f'Generating {len(segments)} Pexels queries via GPT...')
+            queries = generate_queries(segments)
+            QUERY_CACHE.write_text(json.dumps(queries, indent=2))
+            log(f'Queries cached -> {QUERY_CACHE.name}')
 
-    # 3. Download Pexels clips
-    clip_map = download_clips(queries)
-    fallback = next(iter(clip_map.values())) if clip_map else None
-    if not fallback:
-        sys.exit('Error: no B-roll clips downloaded — check PEXELS_API_KEY / HIGGSFIELD_API_KEY')
+        # 3. Download Pexels clips
+        clip_map = download_clips(queries)
+        fallback = next(iter(clip_map.values())) if clip_map else None
+        if not fallback:
+            sys.exit('Error: no B-roll clips downloaded — check PEXELS_API_KEY / HIGGSFIELD_API_KEY')
 
     # 4. Pre-render subtitles
     log(f'Rendering {len(segments)} subtitle overlays...')

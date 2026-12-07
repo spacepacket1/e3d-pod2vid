@@ -38,6 +38,7 @@ Optional:
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -60,7 +61,7 @@ ASSEMBLYAI_KEY = os.environ.get('ASSEMBLYAI_API_KEY', '')
 OPENAI_KEY     = os.environ.get('OPENAI_API_KEY', '')   # TTS only
 CLAUDE_KEY     = os.environ.get('CLAUDE_API_KEY', '')
 PEXELS_KEY     = os.environ.get('PEXELS_API_KEY', '')
-BROLL_PROVIDER = os.environ.get('BROLL_PROVIDER', 'pexels').lower()   # pexels | higgsfield | nasa
+BROLL_PROVIDER = os.environ.get('BROLL_PROVIDER', 'pexels').lower()   # pexels | higgsfield | nasa | auto (pexels, but space-themed lines use the NASA images)
 NASA_PLATES_DIR = os.environ.get('NASA_PLATES_DIR', str(Path(__file__).resolve().parent / 'assets' / 'music_space_plates'))
 BACKDROP_SEED  = int(os.environ.get('BACKDROP_SEED', '0') or 0)
 HF_MAX_CLIPS   = int(os.environ.get('HIGGSFIELD_MAX_CLIPS', '8'))      # spend cap per run
@@ -278,7 +279,12 @@ def download_clips(queries):
 
 # ── NASA / ESA Hubble + Webb image backdrops (no API keys, no downloads) ──────
 
-def nasa_images():
+SPACE_RE = re.compile(r"\b(outer space|space|galaxy|galaxies|nebula|nebulae|cosmos|cosmic|universe|astronomy|astronomical|astronaut|planet|planets|black holes?|wormholes?|milky way|supernova|telescope|hubble|webb|solar system|interstellar|starfield|starry|constellations?|big bang|deep space)\b", re.I)
+
+def is_space_query(q):
+    return bool(SPACE_RE.search(q or ''))
+
+def nasa_images(required=True):
     import random
     from PIL import Image as _Im
     d = Path(NASA_PLATES_DIR)
@@ -293,6 +299,8 @@ def nasa_images():
         except Exception:
             continue
     if not ok:
+        if not required:
+            return []
         sys.exit(f'Error: no usable NASA images in {d} (set NASA_PLATES_DIR)')
     random.Random(BACKDROP_SEED).shuffle(ok)
     return ok
@@ -325,6 +333,23 @@ def nasa_clips(n_segments):
                 nasa_clip(img, out)
             clip_map[q] = str(out)
     return queries, clip_map
+
+def nasa_clips_for_queries(queries):
+    """auto mode: every distinct space-themed query gets its own Hubble/Webb image; returns {query: clip}"""
+    imgs = nasa_images(required=False)
+    space = [q for q in dict.fromkeys(queries) if is_space_query(q)]
+    if not imgs or not space:
+        return {}
+    BROLL_DIR.mkdir(parents=True, exist_ok=True)
+    clip_map = {}
+    for i, q in enumerate(space):
+        img = imgs[i % len(imgs)]
+        out = BROLL_DIR / ('nasa_' + hashlib.md5(f'{img.name}{W}x{H}'.encode()).hexdigest()[:10] + '.mp4')
+        if not out.exists():
+            nasa_clip(img, out)
+        log(f'  space line "{q}" -> {img.name}')
+        clip_map[q] = str(out)
+    return clip_map
 
 # ── PIL rendering ─────────────────────────────────────────────────────────────
 
@@ -434,8 +459,8 @@ def write_srt(segments, srt_path):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def run():
-    if BROLL_PROVIDER not in ('pexels', 'higgsfield', 'nasa'):
-        sys.exit(f'Error: unknown BROLL_PROVIDER {BROLL_PROVIDER!r} (pexels | higgsfield | nasa)')
+    if BROLL_PROVIDER not in ('pexels', 'higgsfield', 'nasa', 'auto'):
+        sys.exit(f'Error: unknown BROLL_PROVIDER {BROLL_PROVIDER!r} (pexels | higgsfield | nasa | auto)')
     nasa = BROLL_PROVIDER == 'nasa'
     required = [(ASSEMBLYAI_KEY, 'ASSEMBLYAI_API_KEY'),
                 (OPENAI_KEY, 'OPENAI_API_KEY')]
@@ -483,8 +508,10 @@ def run():
             QUERY_CACHE.write_text(json.dumps(queries, indent=2))
             log(f'Queries cached -> {QUERY_CACHE.name}')
 
-        # 3. Download Pexels clips
-        clip_map = download_clips(queries)
+        # 3. Download Pexels clips (auto: space-themed lines use the NASA images instead)
+        space_map = nasa_clips_for_queries(queries) if BROLL_PROVIDER == 'auto' else {}
+        clip_map = download_clips([q for q in queries if q not in space_map])
+        clip_map.update(space_map)
         fallback = next(iter(clip_map.values())) if clip_map else None
         if not fallback:
             sys.exit('Error: no B-roll clips downloaded — check PEXELS_API_KEY / HIGGSFIELD_API_KEY')

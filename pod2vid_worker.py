@@ -277,8 +277,14 @@ def transcription_engine(manifest: dict[str, Any]) -> str:
     return str((manifest.get("options") or {}).get("transcriptionEngine") or "assemblyai").lower()
 
 
+def backdrop_mode(manifest: dict[str, Any]) -> str:
+    """stock (Pexels only), nasa (Hubble/Webb images only) or auto (default: stock, but space-themed lines use the images)"""
+    value = str((manifest.get("options") or {}).get("backdrop") or "auto").lower()
+    return value if value in ("stock", "nasa", "auto") else "auto"
+
+
 def uses_nasa_backdrop(manifest: dict[str, Any]) -> bool:
-    return str((manifest.get("options") or {}).get("backdrop") or "").lower() == "nasa"
+    return backdrop_mode(manifest) == "nasa"
 
 
 def music_plates_dir() -> Path:
@@ -825,8 +831,13 @@ def render_job(manifest: dict[str, Any], paths: dict[str, Path]) -> list[dict[st
     env = os.environ.copy()
     env["VIDEO_WIDTH"] = str(config["video_size"][0])
     env["VIDEO_HEIGHT"] = str(config["video_size"][1])
-    if uses_nasa_backdrop(manifest):
-        env["BROLL_PROVIDER"] = "nasa"
+    if backdrop_mode(manifest) in ("nasa", "auto"):
+        if backdrop_mode(manifest) == "nasa":
+            env["BROLL_PROVIDER"] = "nasa"
+        else:
+            env.setdefault("BROLL_PROVIDER", "pexels")
+            if env["BROLL_PROVIDER"] == "pexels":
+                env["BROLL_PROVIDER"] = "auto"
         env["NASA_PLATES_DIR"] = str(music_plates_dir())
         env["BACKDROP_SEED"] = str(int(hashlib.sha256(str(manifest["jobId"]).encode()).hexdigest()[:8], 16) % 100000)
     output_path = paths["work"] / "pipeline-output.mp4"

@@ -49,6 +49,8 @@ import urllib.request
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
+import clips_backdrop as cb
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -61,9 +63,10 @@ ASSEMBLYAI_KEY = os.environ.get('ASSEMBLYAI_API_KEY', '')
 OPENAI_KEY     = os.environ.get('OPENAI_API_KEY', '')   # TTS only
 CLAUDE_KEY     = os.environ.get('CLAUDE_API_KEY', '')
 PEXELS_KEY     = os.environ.get('PEXELS_API_KEY', '')
-BROLL_PROVIDER = os.environ.get('BROLL_PROVIDER', 'pexels').lower()   # pexels | higgsfield | nasa | auto (pexels, but space-themed lines use the NASA images)
+BROLL_PROVIDER = os.environ.get('BROLL_PROVIDER', 'pexels').lower()   # pexels | higgsfield | nasa | auto (pexels, but space-themed lines use the NASA images) | clips (the user's own clips, see clips_backdrop.py)
 NASA_PLATES_DIR = os.environ.get('NASA_PLATES_DIR', str(Path(__file__).resolve().parent / 'assets' / 'music_space_plates'))
 BACKDROP_SEED  = int(os.environ.get('BACKDROP_SEED', '0') or 0)
+CLIPS_MANIFEST = os.environ.get('CLIPS_MANIFEST', '')                 # json list of {path, label, durationSeconds} for BROLL_PROVIDER=clips
 HF_MAX_CLIPS   = int(os.environ.get('HIGGSFIELD_MAX_CLIPS', '8'))      # spend cap per run
 HF_DURATION    = int(os.environ.get('HIGGSFIELD_DURATION', '5'))
 HF_STYLE       = os.environ.get('HIGGSFIELD_STYLE', 'cinematic, soft volumetric light, shallow depth of field, slow camera move, no text, no logos, no real faces')
@@ -397,7 +400,7 @@ def render_subtitle(text, out_path):
 
 # ── Per-segment rendering ─────────────────────────────────────────────────────
 
-def make_clip(seg, idx, total, broll_path, subtitle_png):
+def make_clip(seg, idx, total, broll_path, subtitle_png, broll_offset=0.0):
     start_s  = seg['start'] / 1000.0
     end_s    = seg['end']   / 1000.0
     duration = end_s - start_s
@@ -411,7 +414,7 @@ def make_clip(seg, idx, total, broll_path, subtitle_png):
     cmd = [
         FFMPEG, '-y', '-loglevel', 'error',
         '-ss', str(start_s), '-to', str(end_s), '-i', AUDIO_IN,
-        '-stream_loop', '-1', '-i', broll_path,
+        '-stream_loop', '-1', *(['-ss', f'{broll_offset:.2f}'] if broll_offset > 0 else []), '-i', broll_path,
         '-loop', '1', '-framerate', '25', '-i', subtitle_png,
         '-filter_complex', fc,
         '-map', '[out]', '-map', '0:a',
@@ -459,12 +462,15 @@ def write_srt(segments, srt_path):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def run():
-    if BROLL_PROVIDER not in ('pexels', 'higgsfield', 'nasa', 'auto'):
-        sys.exit(f'Error: unknown BROLL_PROVIDER {BROLL_PROVIDER!r} (pexels | higgsfield | nasa | auto)')
+    if BROLL_PROVIDER not in ('pexels', 'higgsfield', 'nasa', 'auto', 'clips'):
+        sys.exit(f'Error: unknown BROLL_PROVIDER {BROLL_PROVIDER!r} (pexels | higgsfield | nasa | auto | clips)')
     nasa = BROLL_PROVIDER == 'nasa'
+    own_clips = BROLL_PROVIDER == 'clips'
     required = [(ASSEMBLYAI_KEY, 'ASSEMBLYAI_API_KEY'),
                 (OPENAI_KEY, 'OPENAI_API_KEY')]
-    if not nasa:
+    if own_clips:
+        required.append((CLAUDE_KEY, 'CLAUDE_API_KEY'))   # clip matching; falls back to upload order if the call fails
+    elif not nasa:
         required.append((CLAUDE_KEY, 'CLAUDE_API_KEY'))
         required.append((os.environ.get('HIGGSFIELD_API_KEY', ''), 'HIGGSFIELD_API_KEY')
                         if BROLL_PROVIDER == 'higgsfield' else (PEXELS_KEY, 'PEXELS_API_KEY'))
@@ -493,7 +499,18 @@ def run():
     segments = merge_short(utterances)
     log(f'{len(utterances)} utterances -> {len(segments)} segments')
 
-    if nasa:
+    cuts = None
+    if own_clips:
+        # 2+3. The user's own clips: choose one per line from the labels (text only), plan where each line is cut
+        try:
+            clips = cb.validate_clips(json.loads(Path(CLIPS_MANIFEST).read_text()), cb.uploads_dir())
+        except (OSError, ValueError) as error:
+            sys.exit(f'Error: clips are not usable: {error}')
+        assignment, info = cb.match_with_model([c['label'] for c in clips], [seg['text'] for seg in segments])
+        log(f'Clips: {len(clips)} clips for {len(segments)} lines ({info["source"]}: {info["note"]})')
+        cuts = cb.plan_cuts(assignment, [(seg['end'] - seg['start']) / 1000.0 for seg in segments], clips, BACKDROP_SEED)
+        queries, clip_map, fallback = [''] * len(segments), {}, clips[0]['path']
+    elif nasa:
         # 2+3. Hubble/Webb backdrops: one image per segment, no queries or downloads
         queries, clip_map = nasa_clips(len(segments))
         fallback = next(iter(clip_map.values()))
@@ -528,8 +545,11 @@ def run():
     log(f'Rendering {len(segments)} clips...')
     clip_paths = []
     for i, (seg, query) in enumerate(zip(segments, queries)):
-        broll = clip_map.get(query) or fallback
-        clip_paths.append(make_clip(seg, i, len(segments), broll, subtitle_pngs[i]))
+        if cuts:
+            broll, offset = cuts[i]['path'], cuts[i]['offset']
+        else:
+            broll, offset = clip_map.get(query) or fallback, 0.0
+        clip_paths.append(make_clip(seg, i, len(segments), broll, subtitle_pngs[i], offset))
 
     # 6. Concat
     log('Concatenating...')

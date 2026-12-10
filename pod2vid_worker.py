@@ -21,6 +21,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+import clips_backdrop
 import journey_director
 
 try:
@@ -261,6 +262,10 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     engine = manifest["options"].get("transcriptionEngine")
     if engine is not None and str(engine).lower() not in TRANSCRIPTION_ENGINES:
         raise WorkerError("ERR_MANIFEST_VALIDATION", f"Unsupported transcriptionEngine: {engine}")
+    if manifest["mode"] == "render" and backdrop_mode(manifest) == "clips":
+        if preset_config(manifest["preset"]).get("music"):
+            raise WorkerError("ERR_MANIFEST_VALIDATION", "Your own clips cannot be used in a music video", safe_message="Your own clips cannot be used in a music video.")
+        manifest_clips(manifest, require_files=not manifest.get("dryRun"))
     if manifest["mode"] == "render":
         input_payload = manifest.get("input") or {}
         if input_payload.get("kind") not in {"upload", "url", "transcript"}:
@@ -280,9 +285,17 @@ def transcription_engine(manifest: dict[str, Any]) -> str:
 
 
 def backdrop_mode(manifest: dict[str, Any]) -> str:
-    """stock (Pexels only), nasa (Hubble/Webb images only) or auto (default: stock, but space-themed lines use the images)"""
+    """stock (Pexels only), nasa (Hubble/Webb images only), clips (the user's own uploaded clips) or auto (default: stock, but space-themed lines use the images)"""
     value = str((manifest.get("options") or {}).get("backdrop") or "auto").lower()
-    return value if value in ("stock", "nasa", "auto") else "auto"
+    return value if value in ("stock", "nasa", "auto", "clips") else "auto"
+
+
+def manifest_clips(manifest: dict[str, Any], require_files: bool = True) -> list[dict[str, Any]]:
+    """The validated options.clips of a manifest whose backdrop is "clips". Every path must be a proxy mp4 inside the uploads directory."""
+    try:
+        return clips_backdrop.validate_clips((manifest.get("options") or {}).get("clips"), clips_backdrop.uploads_dir(), require_files)
+    except clips_backdrop.ClipsError as error:
+        raise WorkerError("ERR_MANIFEST_VALIDATION", str(error), safe_message=str(error))
 
 
 def uses_nasa_backdrop(manifest: dict[str, Any]) -> bool:
@@ -304,6 +317,8 @@ def resolve_required_env(manifest: dict[str, Any]) -> list[str]:
     needed = list(preset["required_keys"])
     if uses_nasa_backdrop(manifest):
         needed = [key for key in needed if key not in ("PEXELS_API_KEY", "CLAUDE_API_KEY")]
+    elif backdrop_mode(manifest) == "clips":
+        needed = [key for key in needed if key != "PEXELS_API_KEY"]
     if manifest.get("mode") == "render" and manifest.get("input", {}).get("kind") in {"upload", "url"}:
         if transcription_engine(manifest) == "assemblyai" and "ASSEMBLYAI_API_KEY" not in needed:
             needed.append("ASSEMBLYAI_API_KEY")
@@ -847,7 +862,14 @@ def render_job(manifest: dict[str, Any], paths: dict[str, Path]) -> list[dict[st
     env = os.environ.copy()
     env["VIDEO_WIDTH"] = str(config["video_size"][0])
     env["VIDEO_HEIGHT"] = str(config["video_size"][1])
-    if backdrop_mode(manifest) in ("nasa", "auto"):
+    if backdrop_mode(manifest) == "clips":
+        clips_file = paths["work"] / "clips.json"
+        write_json(clips_file, manifest_clips(manifest))
+        env["BROLL_PROVIDER"] = "clips"
+        env["CLIPS_MANIFEST"] = str(clips_file)
+        env["CAST_UPLOAD_DIR"] = clips_backdrop.uploads_dir() or ""
+        env["BACKDROP_SEED"] = str(int(hashlib.sha256(str(manifest["jobId"]).encode()).hexdigest()[:8], 16) % 100000)
+    elif backdrop_mode(manifest) in ("nasa", "auto"):
         if backdrop_mode(manifest) == "nasa":
             env["BROLL_PROVIDER"] = "nasa"
         else:
